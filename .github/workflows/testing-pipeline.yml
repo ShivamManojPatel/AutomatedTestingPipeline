@@ -1,0 +1,193 @@
+name: Automated Testing Pipeline
+
+on:
+  push:
+  pull_request:
+  schedule:
+    - cron: '30 7 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+
+  backend-tests:
+    name: Backend Unit Tests and Coverage
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: maven
+
+      - name: Run backend tests and coverage checks
+        run: mvn -B clean test
+
+      - name: Display backend test results
+        if: always()
+        run: python3 scripts/test_summary.py backend
+
+      - name: Publish backend reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: backend-test-reports
+          path: |
+            target/surefire-reports/
+            target/site/jacoco/
+
+  frontend-tests:
+    name: Frontend Unit Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install dependencies
+        working-directory: frontend
+        run: npm ci
+
+      - name: Run frontend tests
+        working-directory: frontend
+        run: |
+          mkdir -p reports
+          npm test -- --reporter=default --reporter=junit --outputFile=reports/frontend-results.xml
+
+      - name: Display frontend test results
+        if: always()
+        run: python3 scripts/test_summary.py frontend
+
+      - name: Publish frontend reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: frontend-test-reports
+          path: frontend/reports/
+
+  api-tests:
+    name: API Tests - Newman
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    if: github.event_name != 'push'
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: maven
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Install Newman
+        run: npm install -g newman@6.2.3
+
+      - name: Start application and execute API tests
+        run: |
+          mkdir -p reports
+
+          mvn -B spring-boot:run > reports/application.log 2>&1 &
+          APP_PID=$!
+
+          trap 'kill "$APP_PID" 2>/dev/null || true' EXIT
+
+          READY=false
+
+          for i in {1..180}; do
+            if curl -fsS http://localhost:8080/v3/api-docs > /dev/null; then
+              READY=true
+              break
+            fi
+
+            if ! kill -0 "$APP_PID" 2>/dev/null; then
+              break
+            fi
+
+            sleep 5
+          done
+
+          if [ "$READY" != "true" ]; then
+            echo "Application failed to start"
+            cat reports/application.log
+            exit 1
+          fi
+
+          newman run postman/student-reg-tests.postman_collection.json \
+            --env-var "baseUrl=http://localhost:8080" \
+            -r cli,json,junit \
+            --reporter-json-export reports/api-results.json \
+            --reporter-junit-export reports/api-results.xml
+
+      - name: Display API test results
+        if: always()
+        run: python3 scripts/test_summary.py api
+
+      - name: Publish API reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: api-test-reports
+          path: reports/
+
+  selenium-tests:
+    name: Selenium UI and End-to-End Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: maven
+
+      - name: Set up Chrome
+        uses: browser-actions/setup-chrome@v1
+
+      - name: Run Selenium baseline tests
+        run: |
+          mvn -B clean verify \
+            -Dheadless=true \
+            "-Dui.excludedGroups=examples,defect"
+
+      - name: Display Selenium test results
+        if: always()
+        run: python3 scripts/test_summary.py selenium
+
+      - name: Publish Selenium reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: selenium-test-reports
+          path: |
+            target/failsafe-reports/
+            ui-screenshots/
